@@ -16,8 +16,8 @@ One mod folder, `SterlingOrbital`, with everything in it:
   fairing halves, grid fins, landing legs, the octaweb (9x Anvil 1D) and the Anvil Vac upper-stage engine. 24 attitude
   thrusters are built into the interstage and first stage.
 - **Drone ship:** the autonomous drone ship "It Was Never Goodbye", which spawns at sea for drone ship landings.
-- **Flight software (code):** mission control panel, launch webcast, booster guidance and landing, grid fin
-  aerodynamics, landing leg suspension, engine sets (9 / 3 / 1), soot on the first stage after the entry and landing
+- **Flight software (code):** mission control panel, launch webcast with automatic camera direction, booster
+  guidance and landing, grid fin aerodynamics, landing leg suspension, engine sets (9 / 3 / 1), soot on the first stage after the entry and landing
   burns.
 
 ![What's included](sparrow_whats_included.jpg)
@@ -53,6 +53,19 @@ The panel can be resized with the grip in its bottom-right corner or Ctrl + mous
 
 Right-click the octaweb to choose the engine set (9, 3 or 1 engines). The flight software switches sets itself
 during the mission.
+
+## Webcast cameras (new in 1.1)
+
+During a mission the webcast now directs its own cameras and cuts between shots on mission events: pad and tracking
+cameras for liftoff, a chase plane view of the ascent, onboard views down the booster and up from the interstage at
+stage separation, a second-stage view, split screen for the booster and second stage, and the landing camera on the
+pad or the drone ship. Engine light flares the lens like a real broadcast camera.
+
+- **Sterling Orbital** menu > **Webcast Cameras** (Ctrl+Shift+C) turns the camera direction on or off. Off, the
+  webcast keeps your own camera.
+- **Sterling Orbital** menu > **Webcast Lens Effects** (Ctrl+Shift+E) turns the lens flare and camera effects on or
+  off.
+- Both settings are saved. The lens effects need the game's CMAA2 anti-aliasing turned off.
 
 ## Known limitations
 
