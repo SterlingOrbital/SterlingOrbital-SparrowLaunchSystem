@@ -2,7 +2,8 @@
 
 `SterlingFlight.dll` is the code half of the Sterling Orbital mod for Kitten Space Agency: grid fin aerodynamics,
 landing leg suspension, octaweb engine sets, the Sparrow mission autopilot (RTLS and drone ship landings), the
-autonomous drone ship, the Mission Control panel and webcast overlay, soot effects and editor thumbnail fixes.
+autonomous drone ship, the Mission Control panel and webcast overlay, the webcast camera director and lens effects (`CameraRig.cs`,
+`Director.cs`, `LensFx.cs`, `Shaders/sterling_fx.glsl`), soot effects and editor thumbnail fixes.
 It loads through the StarMap mod loader (`[StarMap] EntryAssembly = "SterlingFlight"` in `mod.toml`).
 
 ## Build

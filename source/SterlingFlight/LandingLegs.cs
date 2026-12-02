@@ -135,6 +135,7 @@ namespace SterlingFlight
         public volatile bool NewTouch;      // spring just engaged -> log right away
         public bool RayGround;              // height came from the physics ray (false: heightmap fallback)
         public int SettledFrames;           // visual frames since fully deployed (collider rebuild gate)
+        public bool Visual = true;          // Sparrow leg geometry (visual extension); false for the Condor feet
     }
 
     internal static class ContactMath
@@ -252,7 +253,8 @@ namespace SterlingFlight
                 for (int i = 0; i < mods.Length; i++)
                 {
                     var m = mods[i];
-                    if (m.TemplateId != LegGeo.ModuleId || m.Parent == null) continue;
+                    if (m.Parent == null) continue;
+                    if (m.TemplateId != LegGeo.ModuleId) continue;
                     var leg = LegRegistry.Legs.GetOrAdd(m.InstanceId, id => new Leg { Key = id });
                     leg.Module = m;
                     leg.PartId = m.Parent.Id ?? "";
@@ -501,7 +503,7 @@ namespace SterlingFlight
             {
                 var tree = __instance.Parts;
                 foreach (var leg in LegRegistry.Legs.Values)
-                    if (leg.Settled && leg.Module?.Parent?.FullPart?.Tree == tree) LegVisual.Apply(leg.Module, leg, false);
+                    if (leg.Visual && leg.Settled && leg.Module?.Parent?.FullPart?.Tree == tree) LegVisual.Apply(leg.Module, leg, false);
                 foreach (var fin in Registry.FinObjs.Values)
                     if (fin.Module?.Parent?.FullPart?.Tree == tree) DeflectFinVisual.Apply(fin);
             }

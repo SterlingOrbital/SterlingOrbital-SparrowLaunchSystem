@@ -33,7 +33,8 @@ namespace SterlingFlight
 
         public static bool Alive => Ship != null && !Ship.IsDisposed;
 
-        public static bool IsShip(Vehicle v) => Autopilot.HasPart(v, PartId);
+        // only our own ship (other Sterling mods adopt theirs by name): two station keepers on one ship would fight
+        public static bool IsShip(Vehicle v) => Autopilot.HasPart(v, PartId) && (v.Id ?? "").StartsWith(VehicleId, StringComparison.Ordinal);
 
         /// remember a ship found in the world (e.g. after loading a save)
         public static void Notice(Vehicle v)
@@ -43,8 +44,13 @@ namespace SterlingFlight
 
         public static void Request(double3 padCcf, double distKm, double azDeg)
         {
-            _padCcf = padCcf; _distKm = distKm; _azDeg = azDeg; WantSpawn = true;
+            _padCcf = padCcf; _distKm = distKm; _azDeg = azDeg; _dirOverride = null; WantSpawn = true;
         }
+
+        static double3? _dirOverride;
+        /// move the ship (teleport, it is far out of sight) to this planet-fixed direction; used to line it up with the
+        /// booster's predicted impact at MECO (Condor)
+        public static void MoveTo(double3 dirCcf) { _dirOverride = V.Norm(dirCcf); WantSpawn = true; }
 
         /// main thread, between frames
         public static void ApplyPending()
@@ -66,7 +72,8 @@ namespace SterlingFlight
             var east = V.Norm(V.Cross(axis, up)); var north = V.Cross(up, east);
             double az = _azDeg * Math.PI / 180, ang = _distKm * 1000 / cel.MeanRadius;
             var hor = V.Add(V.Mul(north, Math.Cos(az)), V.Mul(east, Math.Sin(az)));
-            var dir = V.Norm(V.Add(V.Mul(up, Math.Cos(ang)), V.Mul(hor, Math.Sin(ang))));
+            var dir = _dirOverride ?? V.Norm(V.Add(V.Mul(up, Math.Cos(ang)), V.Mul(hor, Math.Sin(ang))));
+            _dirOverride = null;
             double lat = Math.Asin(Math.Clamp(dir.Z, -1, 1)) * 180 / Math.PI, lon = Math.Atan2(dir.Y, dir.X) * 180 / Math.PI;
             double sea = SeaRadius(cel, dir);
 

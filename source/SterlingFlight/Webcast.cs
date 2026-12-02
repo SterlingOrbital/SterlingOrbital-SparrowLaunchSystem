@@ -95,19 +95,25 @@ namespace SterlingFlight
             lock (Pred) Pred.Clear();
             void Add(string key, string label, double t, int chain, string title, string info) =>
                 Events.Add(new Ev { Key = key, Label = label, Nominal = t, Chain = chain, Title = title, Info = info });
+            // captions follow the vehicle profile (Sparrow: nine Anvils / Anvil Vac; Condor: seven Talons / two Aerie Vacs)
+            bool condor = false;   // other Sterling vehicles fly their own webcast (CondorFlight)
+            string veh = condor ? "CONDOR" : "SPARROW";
+            string allEng = condor ? "ALL SEVEN TALON ENGINES ARE" : "ALL NINE ANVIL ENGINES ARE";
+            string upEng = condor ? "THE TWO AERIE VAC ENGINES HAVE" : "THE ANVIL VAC ENGINE HAS";
+            string landEng = condor ? "THREE TALON ENGINES, THEN THE CENTRE ONE, ARE" : "A SINGLE ANVIL ENGINE IS";
             Add("GO", "GO FOR LAUNCH", -12, 0, "GO FOR LAUNCH", "THE FLIGHT COMPUTER HAS TAKEN CONTROL OF THE COUNTDOWN");
-            Add("STARTUP", "STARTUP", -2, 0, "ENGINE STARTUP", "ALL NINE ANVIL ENGINES ARE IGNITING AND THROTTLING UP BEFORE RELEASE");
-            Add("LIFTOFF", "LIFTOFF", 0, 0, "LIFTOFF", "LIFTOFF OF SPARROW - THE VEHICLE HAS CLEARED THE TOWER");
+            Add("STARTUP", "STARTUP", -2, 0, "ENGINE STARTUP", allEng + " IGNITING AND THROTTLING UP BEFORE RELEASE");
+            Add("LIFTOFF", "LIFTOFF", 0, 0, "LIFTOFF", "LIFTOFF OF " + veh + " - THE VEHICLE HAS CLEARED THE TOWER");
             Add("MAXQ", "MAX-Q", 59, 0, "MAX-Q", "MAXIMUM DYNAMIC PRESSURE - THIS IS THE LARGEST AMOUNT OF AERODYNAMIC STRESS EXERTED ON THE VEHICLE");
             Add("MECO", "MECO", 127, 0, "MECO", "MAIN ENGINE CUTOFF - THE FIRST STAGE ENGINES HAVE SHUT DOWN");
             Add("SEP", "STAGE SEP", 129, 0, "STAGE SEPARATION", "THE FIRST AND SECOND STAGES HAVE SEPARATED");
-            Add("SES1", "SES-1", 135, 1, "SECOND ENGINE START", "THE ANVIL VAC ENGINE HAS IGNITED ON THE SECOND STAGE");
+            Add("SES1", "SES-1", 135, 1, "SECOND ENGINE START", upEng + " IGNITED ON THE SECOND STAGE");
             bool ds = Autopilot.Cfg.Droneship;
             if (!ds) Add("BOOSTBACK", "BOOSTBACK", 142, 0, "BOOSTBACK BURN", "THE FIRST STAGE HAS FLIPPED AND IS BURNING TO RETURN TO THE LAUNCH SITE");
             Add("FAIRING", "FAIRING SEP", 180, 1, "FAIRING SEPARATION", "THE PAYLOAD FAIRING HALVES HAVE BEEN JETTISONED");
             Add("ENTRY", "ENTRY BURN", 380, 0, "ENTRY BURN", "THE FIRST STAGE IS SLOWING DOWN TO PROTECT ITSELF DURING REENTRY");
-            Add("LANDBURN", "LANDING BURN", 445, 0, "LANDING BURN", "A SINGLE ANVIL ENGINE IS SLOWING THE FIRST STAGE FOR TOUCHDOWN");
-            Add("LANDING", "LANDING", ds ? 500 : 470, 0, "THE SPARROW HAS LANDED",
+            Add("LANDBURN", "LANDING BURN", 445, 0, "LANDING BURN", landEng + " SLOWING THE FIRST STAGE FOR TOUCHDOWN");
+            Add("LANDING", "LANDING", ds ? 500 : 470, 0, "THE " + veh + " HAS LANDED",
                 ds ? "THE FIRST STAGE HAS TOUCHED DOWN ON THE DRONE SHIP" : "THE FIRST STAGE HAS TOUCHED DOWN BACK AT THE LAUNCH SITE");
             Add("SECO", "SECO", 540, 1, "SECO-1", "SECOND ENGINE CUTOFF - THE SECOND STAGE HAS REACHED ORBIT");
             _caption = _prevCaption = null;
@@ -135,6 +141,14 @@ namespace SterlingFlight
                     t = old.T + (t - old.T) * Math.Clamp((rt - old.Rt) * 1.5, 0.05, 1.0);
                 Pred[key] = (t, rt);
             }
+        }
+
+        /// seconds until a live-predicted event (NaN when the guidance has no fresh prediction)
+        public static double SecondsUntil(string key)
+        {
+            lock (Pred)
+                if (Pred.TryGetValue(key, out var p) && Rt - p.Rt < 3) return p.T - MissionTime();
+            return double.NaN;
         }
 
         /// estimate every event for this frame. Live guidance predictions win; otherwise the nominal time shifted by
@@ -205,6 +219,11 @@ namespace SterlingFlight
                 return;
             }
             if (key == null) return;
+            if (key == "MECO")
+            {   // MAX-Q missed (no peak seen): close it at MECO so it stops drifting ahead of now
+                var mq = Events.Find(x => x.Key == "MAXQ");
+                if (mq != null && !mq.Done) { mq.Actual = Math.Min(mq.Nominal, MissionTime()); mq.DoneRt = Rt; }
+            }
             var ev = Events.Find(x => x.Key == key);
             if (ev == null || ev.Done) return;
             ev.Actual = MissionTime();
@@ -255,28 +274,46 @@ namespace SterlingFlight
         }
 
         /// per frame, before any game UI is drawn
-        internal static float _savedStyleAlpha = -1f;
+        // our own factor on the style alpha this frame (1 = untouched). Undone by dividing it back out, not by restoring a
+        // saved value: with the Sparrow and the Condor mods both fading, the two save/restore pairs could unwind in the
+        // wrong order and leave the game UI stuck almost invisible (missing top bar, half-drawn windows).
+        internal static float _alphaFactor = 1f;
         internal static void BeforeUi()
         {
             UpdateUiAlpha();
             if (UiAlpha >= 0.999f) return;
             var st = ImGui.GetStyle();
-            _savedStyleAlpha = st.Alpha;
-            st.Alpha = Math.Max(0.0001f, st.Alpha * UiAlpha);
+            float was = st.Alpha;
+            st.Alpha = Math.Max(0.0001f, was * UiAlpha);
+            _alphaFactor = was > 0f ? st.Alpha / was : 1f;
         }
 
         /// per frame, after all game UI (Program.DrawFps postfix)
         internal static void Frame()
         {
-            if (_savedStyleAlpha >= 0f) { ImGui.GetStyle().Alpha = _savedStyleAlpha; _savedStyleAlpha = -1f; }
+            if (_alphaFactor != 1f)
+            {
+                var st = ImGui.GetStyle();
+                st.Alpha = Math.Clamp(st.Alpha / _alphaFactor, 0.0001f, 1f);
+                if (st.Alpha > 0.999f) st.Alpha = 1f;
+                _alphaFactor = 1f;
+            }
             UpdateUiAlpha();
 
             var io = ImGui.GetIO();
-            if (io.KeyCtrl && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.W, repeat: false))
+            // other Sterling vehicles (the Condor's CondorFlight) have their own webcast on the same keys: answer only for a
+            // Sparrow, our own running mission or our webcast already showing - two webcasts at once stacked their overlays
+            bool ours = Autopilot.Active || Autopilot.AwaitingRecovery || _mode != Mode.Off || Profiles.For(Program.ControlledVehicle) != null;
+            if (ours && io.KeyCtrl && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.W, repeat: false))
             {
                 if (_mode == Mode.Off) { if (Events.Count == 0) BuildTimeline(); if (Program.DrawUI) { FadeUi(0f, 0.7f); SetMode(Mode.FadeUi); } else SetMode(Mode.Intro); }
                 else Leave();
             }
+
+            // webcast cameras + lens effects (Director.cs, LensFx.cs): run before the mode switch so they also stop cleanly
+            LensFx.Hotkeys();
+            Director.Tick();
+            LensFx.Apply();
 
             switch (_mode)
             {
@@ -343,6 +380,7 @@ namespace SterlingFlight
             _intro = _mode == Mode.Intro ? Rt - _modeRt : 100.0;
             _a = _mode == Mode.Outro ? 1f - Ease.InOutSine((float)Math.Clamp((Rt - _modeRt) / 0.45, 0, 1)) : 1f;
 
+            Director.Draw(_dl, _a);            // split view / picture-in-picture panels, under the HUD
             double t = MissionTime();
             ComputeEstimates(t);
             DrawTimeline(t);

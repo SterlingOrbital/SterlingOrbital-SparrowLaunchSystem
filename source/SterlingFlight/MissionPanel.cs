@@ -142,7 +142,7 @@ namespace SterlingFlight
             ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
             ImGui.PushStyleColor(ImGuiCol.WindowBg, new float4(0, 0, 0, 0));
             var flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoCollapse;
-            if (ImGui.Begin("Sparrow Mission Control", flags))
+            if (ImGui.Begin(Autopilot.P.PanelTitle, flags))
             {
                 _dl = ImGui.GetWindowDrawList();
                 var wp = ImGui.GetWindowPos(); var ws = ImGui.GetWindowSize();
@@ -187,7 +187,7 @@ namespace SterlingFlight
                     Dial("d_inc", "Inclination", "deg", ref c.InclinationDeg, 0f, 140f, 0.5f, "0.0", slot * 1.5f, y);
                     if (c.Droneship)
                     {
-                        Dial("d_ship", "Ship", "km downrange", ref c.ShipKm, 250f, 700f, 5f, "0", slot * 2.5f, y);
+                        Dial("d_ship", "Ship", "km downrange", ref c.ShipKm, Autopilot.P.ShipKmMin, Autopilot.P.ShipKmMax, 5f, "0", slot * 2.5f, y);
                         Dial("d_over", "Overshoot", "km", ref c.AsdsOvershootKm, 0f, 30f, 0.5f, "0.0", slot * 3.5f, y);
                     }
                     y += 100;
@@ -212,7 +212,7 @@ namespace SterlingFlight
                         float aw = TextW(Webcast.FontMed1, 15f, $"{c.HeadingDeg:000.0}°");
                         Label($"pad {c.LatitudeDeg:0.00}° N", half + 30 + aw, y + 17);
                         y += 40;
-                        if (f2 >= 0 && f2 < 0.9) { Text(Webcast.FontMed1, 12.5f, "STAGE 2 TANK NOT FULL: ATTACH THE ANVIL VAC TO ITS BOTTOM ENGINE NODE", 0, y, Warn); y += 20; }
+                        if (f2 >= 0 && f2 < 0.9) { Text(Webcast.FontMed1, 12.5f, "STAGE 2 TANK NOT FULL: ATTACH THE " + Autopilot.P.UpperEngineName.ToUpperInvariant() + " TO ITS ENGINE NODE", 0, y, Warn); y += 20; }
                         if (c.InclinationDeg < Math.Abs(c.LatitudeDeg)) { Text(Webcast.FontMed1, 12.5f, $"LOWEST INCLINATION FROM THIS PAD: {Math.Abs(c.LatitudeDeg):0.0}°", 0, y, Wh(0.6f)); y += 20; }
                     }
 
@@ -221,6 +221,17 @@ namespace SterlingFlight
                     if (Hit("wc", cw - 46, y, 46, 20)) Webcast.Enabled = !Webcast.Enabled;
                     Box(cw - 46, y, 46, 20, Webcast.Enabled ? Wh(1f) : Wh(0.3f), Webcast.Enabled ? Wh(0.1f) : (ImColor8?)null);
                     Text(Webcast.FontSemi1, 12f, Webcast.Enabled ? "ON" : "OFF", cw - 23, y + 3, Webcast.Enabled ? Wh(1f) : Wh(0.5f), 1);
+                    y += 28;
+                    // ---- webcast cameras / camera effects (saved, same as Ctrl+Shift+C / Ctrl+Shift+E)
+                    Label("Webcast cameras", 0, y + 3);
+                    if (Hit("wccam", cw - 46, y, 46, 20)) { Director.Enabled = !Director.Enabled; LensFx.SaveSettings(); }
+                    Box(cw - 46, y, 46, 20, Director.Enabled ? Wh(1f) : Wh(0.3f), Director.Enabled ? Wh(0.1f) : (ImColor8?)null);
+                    Text(Webcast.FontSemi1, 12f, Director.Enabled ? "ON" : "OFF", cw - 23, y + 3, Director.Enabled ? Wh(1f) : Wh(0.5f), 1);
+                    y += 28;
+                    Label(LensFx.Blocked.Length > 0 ? "Camera effects (unavailable)" : "Camera effects", 0, y + 3);
+                    if (Hit("wcfx", cw - 46, y, 46, 20)) { LensFx.Enabled = !LensFx.Enabled; LensFx.SaveSettings(); }
+                    Box(cw - 46, y, 46, 20, LensFx.Enabled ? Wh(1f) : Wh(0.3f), LensFx.Enabled ? Wh(0.1f) : (ImColor8?)null);
+                    Text(Webcast.FontSemi1, 12f, LensFx.Enabled ? "ON" : "OFF", cw - 23, y + 3, LensFx.Enabled ? Wh(1f) : Wh(0.5f), 1);
                     y += 34;
 
                     // ---- launch / repeat

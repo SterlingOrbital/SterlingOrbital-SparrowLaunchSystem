@@ -46,8 +46,19 @@ namespace SterlingFlight
 
     internal static class Autopilot
     {
-        public const string SaveName = "Sparrow_RTLS_Pad";
+        /// the profile of the current / selected mission (Sparrow or Condor, Profiles.cs)
+        public static VehicleProfile P = Profiles.Sparrow;
+        public static string SaveName => P.SaveName;
         public static readonly MissionConfig Cfg = new();
+
+        /// switch the mission to another vehicle profile (only between missions); its design defaults go into the config
+        public static void Select(VehicleProfile p)
+        {
+            if (ReferenceEquals(P, p) || Active || AwaitingRecovery) return;
+            P = p;
+            Cfg.SepAltKm = p.SepAltKm; Cfg.ShipKm = p.ShipKm; Cfg.OvershootKm = p.OvershootKm; Cfg.AsdsOvershootKm = p.AsdsOvershootKm;
+            Log.Info("mission profile: " + p.Name);
+        }
         public static bool Active;
         /// booster landed and the upper stage is in orbit: flight control is shut down, the panel offers RECOVER VEHICLE
         public static bool AwaitingRecovery;
@@ -82,7 +93,10 @@ namespace SterlingFlight
         // ------------------------------------------------------------------ start / stop
         public static void Start(Vehicle v)
         {
-            if (!HasPart(v, Parts.Octaweb)) { Event("no Sparrow octaweb on the controlled vehicle"); return; }
+            SnapshotPilotSettings(v);
+            var prof = Profiles.For(v);
+            if (prof != null) Select(prof);
+            if (!HasPart(v, Parts.Octaweb)) { Event($"no {P.Name} booster ({P.BoosterKey}) on the controlled vehicle"); return; }
             Measure(v);
             if (!Cfg.AtSupportedSite) { Event($"automated flights are KSC-only for now (pad at {Cfg.LatitudeDeg:0.00}, {Cfg.LongitudeDeg:0.00})"); return; }
             Stack = Booster = Upper = null;
@@ -108,7 +122,7 @@ namespace SterlingFlight
                   $"orbit {Cfg.OrbitKm:0} km at {Math.Max(Cfg.InclinationDeg, Math.Abs(Cfg.LatitudeDeg)):0.0} deg, pad latitude {Cfg.LatitudeDeg:0.00}, azimuth {Cfg.HeadingDeg:0.0}");
         }
 
-        static readonly HashSet<string> BoosterParts = new() { Parts.Octaweb, Parts.S1Tank, Parts.Interstage, "SparrowGridFinPart", "SparrowLandingLegPart" };
+        static HashSet<string> BoosterParts => P.BoosterParts;
 
         /// everything the mission needs, read from the vehicle on the pad
         /// extra diagnostics (attitude-thruster lines every 2 s in descent, feed probes): set env STERLING_DEBUG=1
@@ -287,6 +301,7 @@ namespace SterlingFlight
             catch (Exception e) { Log.Error("recover: " + e); }
             Log.Info("mission: recovered " + (gone.Count > 0 ? string.Join(" + ", gone) : "nothing (already gone)"));
             if (Cfg.Droneship) DroneShip.Ship = null;
+            if (Alive(Upper)) ReleaseAttitude(Upper!);           // control switches back to it: hand it back again
             foreach (var v in new[] { Stack, Booster, Upper }) if (v != null) { FinCommand.TryRemove(v, out _); LastTick.TryRemove(v, out _); }
             Stack = Booster = Upper = null;
             PreExisting.Clear();
@@ -357,6 +372,7 @@ namespace SterlingFlight
         /// point the vehicle's nose (assembly +X) along fwdCci; roll reference rollUpCci (its -Z faces it)
         public static void Point(Vehicle v, double3 fwdCci, double3 rollUpCci, float rateLimit = 0f)
         {
+            _releaseUntil.Remove(v);                                  // flying it again: stop re-applying a hand-back
             var fc = v.FlightComputer;
             var f = V.Norm(fwdCci);
             if (V.Len(f) < 0.5) return;
@@ -381,15 +397,85 @@ namespace SterlingFlight
             fc.AttitudeFrame = VehicleReferenceFrame.EnuBody;
             fc.AttitudeTrackTarget = FlightComputerAttitudeTrackTarget.Custom;
             fc.CustomAttitudeTarget = VehicleReferenceFrame.EnuBody.QuaternionToEulerAngles(frame2Desired);
+            _lastCmd[v] = fc.CustomAttitudeTarget;
             if (rateLimit > 0f) fc.RateLimit = rateLimit;
         }
 
+        // The pilot's flight computer settings from before the mission. Point() switches to the EnuBody (local horizon)
+        // frame, the Strict profile and a rate limit; handing back without undoing that left Rate mode holding zero rate
+        // relative to the horizon, which turns with the orbit -> the upper stage kept slowly pitching after the mission.
+        static (VehicleReferenceFrame Frame, float RateLimit, double Deadband)? _pilot;
+
+        static void SnapshotPilotSettings(Vehicle v)
+        {
+            try
+            {
+                var fc = v.FlightComputer;
+                _pilot = (fc.AttitudeFrame, fc.RateLimit, fc.AngleDeadband);
+            }
+            catch (Exception ex) { Log.ErrorOnce("pilot-snap", "pilot settings: " + ex.Message); }
+        }
+
+        // A single write to the flight computer can be undone by the physics worker's copy of it (KSA copies the
+        // flight computer state between threads), so a hand-back is re-applied every frame for a few seconds. That
+        // matters for CustomAttitudeTarget: with no track target (the pilot's Rate mode) KSA reads it as the wanted
+        // turn RATE, so the attitude angles left there by Point() made Rate spin the stage up (2026-12-01).
+        // vehicles handed back to the pilot (watched until the autopilot flies them again or they are gone) and the
+        // attitude target Point() last left on each: a leftover equal to it is ours, never the pilot's
+        static readonly Dictionary<Vehicle, double> _releaseUntil = new();
+        static readonly Dictionary<Vehicle, double3> _lastCmd = new();
+
+        /// called every frame (UI hook): keep handed-back vehicles released until the hand-back has stuck
+        public static void ReapplyReleases(Vehicle veh)
+        {
+            if (_releaseUntil.Count == 0) return;
+            foreach (var kv in _releaseUntil.ToArray())
+            {
+                var v = kv.Key;
+                if (!ReferenceEquals(v, veh) && !v.IsDisposed) continue;
+                if (v.IsDisposed) { _releaseUntil.Remove(v); _lastCmd.Remove(v); continue; }
+                try
+                {
+                    var fc = v.FlightComputer;
+                    bool stale = _lastCmd.TryGetValue(v, out var last) && fc.CustomAttitudeTarget != double3.Zero
+                                 && V.Len(V.Sub(fc.CustomAttitudeTarget, last)) < 1e-6;
+                    if (fc.AttitudeTrackTarget == FlightComputerAttitudeTrackTarget.Custom)
+                    {
+                        // the game can put our old Custom target back (seen after RECOVER removed the booster): hand back
+                        // again while the window is open, or whenever it is still exactly the target we left
+                        if (Now <= kv.Value || stale) { ReleaseCore(v); Log.InfoOnce("handback-custom-" + v.Id, "hand-back re-applied on " + v.Id + " (track target was back on Custom)"); }
+                    }
+                    else if (fc.AttitudeTrackTarget == FlightComputerAttitudeTrackTarget.None && (stale || (Now <= kv.Value && fc.CustomAttitudeTarget != double3.Zero)))
+                    {
+                        fc.CustomAttitudeTarget = double3.Zero;              // Rate mode reads it as a turn RATE: clear our leftover
+                        Log.InfoOnce("handback-clear-" + v.Id, "hand-back: cleared leftover rate target on " + v.Id);
+                    }
+                }
+                catch (Exception ex) { Log.ErrorOnce("pilot-reapply", "hand-back: " + ex.Message); _releaseUntil.Remove(v); }
+            }
+        }
+
         public static void ReleaseAttitude(Vehicle v)
+        {
+            ReleaseCore(v);
+            _releaseUntil[v] = Now + 3.0;
+        }
+
+        static void ReleaseCore(Vehicle v)
         {
             var fc = v.FlightComputer;
             fc.AttitudeMode = FlightComputerAttitudeMode.Manual;
             fc.AttitudeTrackTarget = FlightComputerAttitudeTrackTarget.None;
             fc.CustomAttitudeTarget = double3.Zero;
+            if (_pilot is not { } p) return;
+            try
+            {
+                fc.AttitudeFrame = p.Frame;
+                fc.RateLimit = p.RateLimit;
+                foreach (var prof in Enum.GetValues<FlightComputerAttitudeProfile>())
+                    if (Math.Abs(prof.GetDeadband() - p.Deadband) < 1e-9) { if (fc.AngleDeadband != p.Deadband) fc.SetAttitudeProfile(prof); break; }
+            }
+            catch (Exception ex) { Log.ErrorOnce("pilot-restore", "pilot settings restore: " + ex.Message); }
         }
 
         /// grid fin torque request from the attitude error (vehicle nose vs. wanted nose), body axes
@@ -430,20 +516,8 @@ namespace SterlingFlight
             return any;
         }
 
-        /// octaweb engine set (9 / 3 / 1); lights the groups if needed
-        public static bool EngineSet(Vehicle v, int n)
-        {
-            foreach (var p in v.Parts.Parts)
-            {
-                if (p.Template?.Id != Parts.Octaweb) continue;
-                if (!EngineSets.Find(p, out var c, out var pair, out var outer)) continue;
-                EngineSets.Mode[c!.InstanceId] = n;
-                if (!c.IsActive) c.SetIsActive(v, true);
-                EngineSets.Enforce(v, c, pair!, outer!);
-                return true;
-            }
-            return false;
-        }
+        /// booster engine set (Sparrow octaweb 9 / 3 / 1, Condor Talons 7 / 3 / 1); lights the engines if needed
+        public static bool EngineSet(Vehicle v, int n) => P.SetEngines(v, n);
 
         public static bool ActivateEngines(Vehicle v, string partId)
         {
@@ -487,11 +561,16 @@ namespace SterlingFlight
         }
     }
 
+    /// part ids of the active profile (names kept from the Sparrow-only days: Octaweb = the booster's engine part)
     internal static class Parts
     {
-        public const string Octaweb = "SparrowOctawebPart", S1Tank = "SparrowS1TankPart", Interstage = "SparrowInterstagePart",
-            S2Tank = "SparrowS2TankPart", VacEngine = "AnvilVacEnginePart", Fairing = "SparrowFairingHalfPart",
-            GridFinAnim = "SparrowGridFinDeploy", LegAnim = "SparrowLandingLegDeploy";
+        public static string Octaweb => Autopilot.P.BoosterKey;
+        public static string S1Tank => Autopilot.P.S1Tank;
+        public static string Interstage => Autopilot.P.SepPart;
+        public static string S2Tank => Autopilot.P.S2Tank;
+        public static string VacEngine => Autopilot.P.UpperEngine;
+        public static string Fairing => Autopilot.P.Fairing;
+        public static string LegAnim => Autopilot.P.LegAnim;
     }
 
     /// local navigation state of one vehicle (CCI unless noted)
@@ -534,8 +613,14 @@ namespace SterlingFlight
     // ====================================================================== booster (and the stack before staging)
     internal static class BoosterGuidance
     {
-        const double AnvilSlN = 845e3, AnvilVacN = 914e3, Ve = 2950;   // per Anvil 1D, effective exhaust velocity
+        // per booster engine, from the profile (Sparrow: Anvil 1D 845 kN / 2950 m/s; Condor: measured Talon numbers)
+        static double EngineN => Autopilot.P.EngineSlN;
+        static double Ve => Autopilot.P.Ve;
+        static int EnginesAll => Autopilot.P.EnginesAll;
+        static bool _thrustMeasured;
+        static int _landEng;
         static bool _maxQ, _finsOut, _legsOut, _entryDone, _bbLow;
+        static bool _maxQEv; static double _qPeak;
         static double _pitchBias, _entryStartSpeed;
         static double _phaseFlag;
         static double3 _bbDir;
@@ -578,7 +663,7 @@ namespace SterlingFlight
 
         public static double Beta(Nav n) => Autopilot.Cfg.Droneship
             ? (_betaDense > 0 ? _betaDense : 1500)                             // thin-air measurements are noise (flight 2: 6800 vs 1460)
-            : (_beta > 0 ? _beta : n.Mass / 10.5);                              // fallback: Cd 1 on the 3.7 m body
+            : (_beta > 0 ? _beta : n.Mass / Autopilot.P.CdA);                   // fallback: Cd 1 on the body (Sparrow 3.7 m: 10.5 m^2)
 
         static double _lastRcsLog = double.NegativeInfinity;
 
@@ -628,12 +713,13 @@ namespace SterlingFlight
             {
                 case "COUNTDOWN":
                     _maxQ = _finsOut = _legsOut = _entryDone = _bbLow = false;
+                    _maxQEv = false; _qPeak = 0;
                     _pitchBias = 0; _beta = 0; _betaDense = 0; _havePrev = false; _steerSign = 1; _lastSteerMiss = -1;
-                    _haveAeroAcc = false; _lastAeroDiag = 0;
+                    _haveAeroAcc = false; _lastAeroDiag = 0; _thrustMeasured = false; _landEng = Autopilot.P.EnginesLandStart; _haveWantF = false;
                     Autopilot.Point(v, n.Up, n.Heading(Autopilot.Cfg.HeadingDeg + 180, 0), 6f);
                     if (tPh > Autopilot.CountdownSeconds)
                     {
-                        Autopilot.EngineSet(v, 9);
+                        Autopilot.EngineSet(v, EnginesAll);
                         Autopilot.SetEngine(v, true, 1f);
                         Autopilot.SetStackPhase("IGNITION");
                     }
@@ -663,8 +749,13 @@ namespace SterlingFlight
                     var dir = n.Heading(Autopilot.Cfg.HeadingDeg, pitch);
                     Autopilot.Point(v, dir, n.Up, 3f);
                     float thr = 1f;
-                    if (n.Q > 30000) { thr = 0.72f; if (!_maxQ) { _maxQ = true; Autopilot.Event("max-Q throttle down"); Webcast.OnPhase("MAXQ"); } }
+                    if (n.Q > 30000) { thr = 0.72f; if (!_maxQ) { _maxQ = true; Autopilot.Event("max-Q throttle down"); } }
+                    // webcast MAX-Q at the real peak of dynamic pressure (a light ascent never reaches the 30 kPa
+                    // throttle-down, and the marker then drifted ahead of "now" for the rest of the flight)
+                    if (n.Q > _qPeak) _qPeak = n.Q;
+                    else if (!_maxQEv && _qPeak > 5000 && n.Q < 0.97 * _qPeak) { _maxQEv = true; Autopilot.Event($"max-Q {_qPeak / 1000:0.0} kPa"); Webcast.OnPhase("MAXQ"); }
                     Autopilot.SetEngine(v, true, thr);
+                    MeasureThrust(v, tPh);
                     // RTLS MECO: stop when the booster holds just the propellant the return needs
                     double prop = Autopilot.PropellantKg(v, Parts.S1Tank);
                     double dry = Autopilot.Cfg.BoosterDryT * 1000;
@@ -674,9 +765,9 @@ namespace SterlingFlight
                     Autopilot.Telemetry += $"  S1 prop {prop / 1000:0.0} t (RTLS needs {need / 1000:0.0} t)";
                     // predicted altitude at MECO from the propellant left above the RTLS reserve; trim the pitch
                     // program so separation happens near SepAltKm (the real RTLS flies a lofted ascent)
-                    double mdot = 9 * AnvilSlN * thr / Ve;
+                    double mdot = EnginesAll * EngineN * thr / Ve;
                     double tm = Math.Max(0, (prop - need) / mdot);
-                    double aUp = 9 * AnvilSlN * thr / Math.Max(n.Mass, 1) * Math.Sin(pitch * Math.PI / 180) - n.G;
+                    double aUp = EnginesAll * EngineN * thr / Math.Max(n.Mass, 1) * Math.Sin(pitch * Math.PI / 180) - n.G;
                     double predAlt = n.Alt + n.Vz * tm + 0.5 * aUp * tm * tm;
                     if (tPh > 60 && tm > 8 && !Autopilot.Cfg.Droneship)
                         _pitchBias = Math.Clamp(_pitchBias + (Autopilot.Cfg.SepAltKm * 1000 - predAlt) / 1000.0 * 0.02 * dt, -8, 8);
@@ -693,6 +784,7 @@ namespace SterlingFlight
                     {
                         if (Autopilot.Cfg.Droneship && !shipCut) Autopilot.Event($"drone ship out of reach: MECO on the landing reserve (impact {_iipKm:0} km, ship {_shipKm:0} km)");
                         if (shipCut) Autopilot.Event($"MECO on target: impact {_iipKm:0} km, ship {_shipKm:0} km");
+                        if (shipCut && Autopilot.P.AlignShipAtMeco) AlignShip(n, pad);
                         Autopilot.SetEngine(v, false, 0f);
                         Autopilot.SetStackPhase("MECO");
                         Autopilot.Event($"S1 propellant {prop / 1000:0.0} t, RTLS reserve {need / 1000:0.0} t");
@@ -705,7 +797,7 @@ namespace SterlingFlight
                     Autopilot.Point(v, V.Norm(n.VSurf), n.Up, 3f);
                     if (tPh > 2.0)
                     {
-                        if (!Autopilot.FireDecouplers(v, Parts.Interstage)) Autopilot.Event("no interstage decoupler found");
+                        if (!Autopilot.FireDecouplers(v, Parts.Interstage)) Autopilot.Event($"no stage-separation decoupler found ({Parts.Interstage})");
                         Autopilot.SetStackPhase("STAGE SEP");
                     }
                     break;
@@ -716,7 +808,7 @@ namespace SterlingFlight
                     {
                         Autopilot.Booster = v;
                         if (Autopilot.Cfg.WatchBooster && Program.ControlledVehicle != v) TrySetControlled(v);
-                        Autopilot.Deploy(v, Parts.GridFinAnim, true);
+                        if (Autopilot.P.FinDeployAnim != null) Autopilot.Deploy(v, Autopilot.P.FinDeployAnim, true);
                         _finsOut = true;
                         Autopilot.SetStackPhase(Autopilot.Cfg.Droneship ? "COAST" : "FLIP");
                     }
@@ -752,7 +844,7 @@ namespace SterlingFlight
                     _bbDir = miss > 1 ? V.Norm(V.Add(V.Norm(err), V.Mul(n.Up, 0.03))) : _bbDir;
                     Autopilot.Point(v, _bbDir, n.Up, 6f);
                     if (!_bbLow && miss < 5000) { _bbLow = true; Autopilot.EngineSet(v, 1); }
-                    else if (!_bbLow) Autopilot.EngineSet(v, 3);
+                    else if (!_bbLow) Autopilot.EngineSet(v, Autopilot.P.EnginesBoostback);
                     bool aligned = n.AngleTo(_bbDir) < 15;
                     Autopilot.SetEngine(v, aligned, _bbLow ? (float)Math.Clamp(miss / 5000.0, 0.0, 1.0) : 1f);
                     Autopilot.Telemetry += $"  impact miss {miss / 1000:0.00} km";
@@ -769,10 +861,10 @@ namespace SterlingFlight
                 case "AERO":
                 {
                     Autopilot.SetEngine(v, false, 0f);
-                    if (!_finsOut) { Autopilot.Deploy(v, Parts.GridFinAnim, true); _finsOut = true; }
+                    if (!_finsOut) { if (Autopilot.P.FinDeployAnim != null) Autopilot.Deploy(v, Autopilot.P.FinDeployAnim, true); _finsOut = true; }
                     PredictEntry(n);
-                    var want = AeroSteer(n, pad, 15);
-                    Autopilot.Point(v, want, n.Up, 5f);
+                    var want = AeroSteer(n, pad, Autopilot.P.AeroMaxTiltDeg);
+                    Autopilot.Point(v, want, StrakeRoll(v, want, n.Up), 5f);
                     Autopilot.FinsToward(v, want);
                     // entry burn (3 engines) protects the booster through the dense air
                     if (!_entryDone && n.Vz < 0 && n.Alt < 60000 && n.Alt > 25000 && V.Len(n.VSurf) > 450)
@@ -810,7 +902,7 @@ namespace SterlingFlight
                     }
                     Autopilot.Point(v, retro, n.Up, 5f);
                     Autopilot.FinsToward(v, retro);
-                    Autopilot.EngineSet(v, 3);
+                    Autopilot.EngineSet(v, Autopilot.P.EnginesEntry);
                     Autopilot.SetEngine(v, n.AngleTo(retro) < 20, 1f);
                     double sp = V.Len(n.VSurf);
                     double minFrac = Autopilot.Cfg.Droneship ? 0.35 : 0.65;
@@ -830,6 +922,16 @@ namespace SterlingFlight
 
                 case "LANDED":
                     Autopilot.SetEngine(v, false, 0f);
+                    // Condor flight 1: ~1 s after touchdown the booster climbed 5 m with no leg loaded (an engine still
+                    // pushing ~2 MN), fell back and broke the aft module. Switch every booster engine off as well.
+                    if (Autopilot.P.EnginesLandFinal != Autopilot.P.EnginesLandStart) Autopilot.EngineSet(v, 0);
+                    if (tPh < 8 && Autopilot.Now - _lastLandLog > 0.5)
+                    {
+                        _lastLandLog = Autopilot.Now;
+                        var perf = v.FlightComputer.ActiveEnginePerformanceMax;
+                        Log.Info($"landed: h {bottom:0.00} m, vz {n.Vz:+0.00;-0.00} m/s, engines max thrust {perf.Thrust / 1000:0} kN, " +
+                                 $"main nozzles firing {MainNozzlesFiring(v)}");
+                    }
                     Autopilot.Point(v, n.Up, n.Heading(0, 0), 3f);
                     if (tPh > 6)
                     {
@@ -841,6 +943,15 @@ namespace SterlingFlight
                     }
                     break;
             }
+        }
+
+        static int MainNozzlesFiring(Vehicle v)
+        {
+            int k = 0;
+            var e = v.Parts.RocketNozzles.ModulesAndAllStates.GetEnumerator();
+            while (e.MoveNext())
+                if (e.Current.Module is not TurbineExhaustNozzle && e.Current.Module.FxExitRadius >= SootSkin.MinMainNozzleRadius && e.Current.State.DutyCycle > 0f) k++;
+            return k;
         }
 
         /// webcast: seconds until the booster falls through the entry-burn altitude (60 km)
@@ -867,39 +978,87 @@ namespace SterlingFlight
                 Webcast.Predict("LANDBURN", eta);
                 Webcast.Predict("LANDING", eta + 2 * (stop + 20) / vd);
             }
-            if (allowed && n.Vz < -5 && stop >= bottom - 20) Autopilot.SetStackPhase("LANDING BURN");
+            if (allowed && n.Vz < -5 && stop >= bottom - 20) { _landEng = Autopilot.P.EnginesLandStart; Autopilot.SetStackPhase("LANDING BURN"); }
         }
 
-        static double OneEngineAccel(Nav n) => AnvilSlN / Math.Max(n.Mass, 1000);
+        static double OneEngineAccel(Nav n) => EngineN / Math.Max(n.Mass, 1000);
 
-        /// height lost before a one-engine burn at thrustFrac (lit after 1 s) brings the descent to a stop, with drag
+        /// sink speed at which the landing burn drops to the final engine set: what that set at 90 % can stop in about
+        /// LandFinalPhaseM (heavy booster -> low; flight 2: 1 Talon only just beat the weight and the switch came at once)
+        static double SwitchSpeed(Nav n)
+        {
+            var P = Autopilot.P;
+            double net = Math.Max(0.9 * P.EngineAccel(n.Mass, P.EnginesLandFinal) - n.G, 0.3);
+            return Math.Clamp(Math.Sqrt(2 * net * P.LandFinalPhaseM), 12.0, P.LandSwitchSpeed);
+        }
+
+        /// height lost before the landing burn at thrustFrac (lit after 1 s) brings the descent to a stop, with drag.
+        /// One engine (Sparrow); Condor: EnginesLandStart down to LandSwitchSpeed, then EnginesLandFinal at 85 %.
         static double BurnStopDrop(Nav n, double thrustFrac)
         {
+            var P = Autopilot.P;
             double v = Math.Max(0, -n.Vz), vtot = Math.Max(V.Len(n.VSurf), 1);
-            double beta = Beta(n), rho0 = 2 * n.Q / (vtot * vtot), aT = OneEngineAccel(n) * thrustFrac;
+            double beta = Beta(n), rho0 = 2 * n.Q / (vtot * vtot);
+            double aT = P.EngineAccel(n.Mass, P.EnginesLandStart) * thrustFrac;
+            double aT1 = P.EngineAccel(n.Mass, P.EnginesLandFinal) * 0.85;
+            bool twoPhase = P.EnginesLandStart != P.EnginesLandFinal && P.LandSwitchSpeed > 0;
+            double vSw = twoPhase ? SwitchSpeed(n) : 0;
             double drop = 0, dt = 0.05;
             for (int i = 0; i < 6000 && v > 0; i++)
             {
                 double rho = rho0 * Math.Exp(drop / 7200.0);                 // denser as it falls
-                double a = (i * dt < 1.0 ? 0 : aT) + 0.5 * rho * v * v / beta - n.G;
+                double thrust = i * dt < 1.0 ? 0 : (twoPhase && v <= vSw ? aT1 : aT);
+                double a = thrust + 0.5 * rho * v * v / beta - n.G;
                 v -= a * dt;
                 if (v > 0) drop += v * dt;
             }
             return drop;
         }
 
+        /// Condor: once the booster is lit, KSA reports the real Talon thrust and mass flow - use them from here on
+        static void MeasureThrust(Vehicle v, double tPh)
+        {
+            var P = Autopilot.P;
+            if (!P.MeasureThrust || _thrustMeasured || tPh < 3) return;
+            var perf = v.FlightComputer.ActiveEnginePerformanceMax;
+            if (perf.Thrust < 1e5f || perf.MassFlowRate < 1f) return;
+            _thrustMeasured = true;
+            double perEngine = perf.Thrust / (double)P.EnginesAll, ve = perf.Thrust / (double)perf.MassFlowRate;
+            Autopilot.Event($"{P.Name} engines measured: {perEngine / 1000:0} kN each at the pad (was {P.EngineSlN / 1000:0}), exhaust velocity {ve:0} m/s (was {P.Ve:0})");
+            P.EngineSlN = perEngine; P.Ve = ve;
+        }
+
         static void LandingBurn(Vehicle v, Nav n, double3 pad, double bottom, double dt)
         {
-            Autopilot.EngineSet(v, 1);
+            var P = Autopilot.P;
+            if (_landEng < P.EnginesLandFinal) _landEng = P.EnginesLandStart;
+            Autopilot.EngineSet(v, _landEng);
             // user: legs out 1.5 s after the landing burn lights (sim time); safety: by 600 m above the pads regardless
-            if (!_legsOut && (Autopilot.Now - Autopilot.PhaseStart > LegDeployDelay || bottom - LegClearance < 600)) { Autopilot.Deploy(v, Parts.LegAnim, true); _legsOut = true; Autopilot.Event("legs deploy"); }
-            double aMax = OneEngineAccel(n);
+            // (Condor: legs take 8 s, so at ignition / by 1.5 km)
+            if (!_legsOut && (Autopilot.Now - Autopilot.PhaseStart > LegDeployDelay || bottom - LegClearance < P.LegDeployBelow)) { Autopilot.Deploy(v, Parts.LegAnim, true); _legsOut = true; Autopilot.Event("legs deploy"); }
+            double aMax = P.EngineAccel(n.Mass, _landEng);
             double hover = n.G / aMax;                                       // throttle that holds weight
             double vDown = -n.Vz;
             double thr;
             // 'bottom' is the engine bells; the leg pads reach ~4.1 m below them (flight 6: bells 4.4 m up, pads 0.3 m)
             double padH = bottom - LegClearance;
-            if (padH > 4)
+            if (padH > 4 && _landEng > P.EnginesLandFinal)
+            {
+                // Condor first phase (user: starts on 3, down to 1 for the touchdown): brake on the big set to
+                // LandSwitchSpeed by the height one engine at 85 % needs to finish, then drop to the final set
+                double sink = Autopilot.Cfg.FinalSinkMs, vs = SwitchSpeed(n);
+                double a1 = P.EngineAccel(n.Mass, P.EnginesLandFinal);
+                double hSw = (vs * vs - sink * sink) / (2 * Math.Max(0.85 * a1 - n.G, 1.0)) + 1.5;
+                double h = Math.Max(padH - hSw, 1.0);
+                double need = (vDown * vDown - vs * vs) / (2 * h) + n.G - 0.5 * n.Q / Beta(n);
+                thr = need / aMax;
+                if (vDown <= vs * 1.03 || padH <= hSw)
+                {
+                    Autopilot.Event($"landing burn: {_landEng} -> {P.EnginesLandFinal} engine(s) at {padH:0} m, {vDown:0.0} m/s down (switch height {hSw:0} m)");
+                    _landEng = P.EnginesLandFinal;
+                }
+            }
+            else if (padH > 4)
             {
                 // suicide burn: constant-deceleration profile that only reaches FinalSink 1.5 m above the pads' contact
                 double h = Math.Max(padH - 1.5, 0.5);
@@ -911,6 +1070,7 @@ namespace SterlingFlight
             }
             else
             {
+                if (_landEng > P.EnginesLandFinal) { _landEng = P.EnginesLandFinal; Autopilot.EngineSet(v, _landEng); aMax = P.EngineAccel(n.Mass, _landEng); hover = n.G / aMax; }
                 // last few metres: hold the touchdown sink rate, no hover-and-translate (user: one solid trajectory
                 // to the deck centre, slowing right before touchdown)
                 double sink = Math.Clamp(Autopilot.Cfg.FinalSinkMs + padH * 0.15, Autopilot.Cfg.FinalSinkMs, 2.5);
@@ -994,6 +1154,24 @@ namespace SterlingFlight
             _iipKm = Ang(padNow, imp) * R / 1000; _shipKm = Ang(padNow, target) * R / 1000;
         }
 
+        /// Condor drone ship: the ship waits on the launch-azimuth great circle, but the longer booster flight curves off it
+        /// (flight 2: impact 7.2 km to the side at MECO). Move the ship sideways onto the predicted impact - the plan a
+        /// real recovery team flies to - keeping its downrange distance.
+        static void AlignShip(Nav n, double3 ship)
+        {
+            if (n.Body is not Celestial cel) return;
+            var (imp, _) = Impact.PredictDrag(n, V.Len(ship), Beta(n), true);
+            var s = V.Norm(ship); var p = V.Norm(PadNowCci(n));
+            var down = V.Norm(V.Sub(V.Mul(s, V.Dot(s, p)), p));             // downrange at the ship (away from the pad)
+            var across = V.Norm(V.Cross(s, down));
+            double off = V.Dot(V.Sub(imp, ship), across);
+            if (Math.Abs(off) < 300) { Autopilot.Event($"drone ship already on the track ({off:0} m across)"); return; }
+            var newCci = V.Add(ship, V.Mul(across, off));
+            var dirCcf = V.Norm(Double3Ex.Transform(newCci, cel.GetCci2Ccf()));
+            DroneShip.MoveTo(dirCcf);
+            Autopilot.Event($"drone ship repositioned {off / 1000:+0.0;-0.0} km across onto the predicted impact");
+        }
+
         static double3 PadNowCci(Nav n)
         {
             if (n.Body is Celestial cel) return Double3Ex.Transform(Autopilot.PadCcf, cel.GetCcf2Cci());
@@ -1020,10 +1198,27 @@ namespace SterlingFlight
         /// engines-first descent: retrograde tilted to move the impact point onto the pad (kOS coast logic:
         /// the body tilts opposite to the needed correction; the grid fins hold it there)
         const double BurnCarrySeconds = 3.6;   // aim past the target by sideways speed x this (landing-burn drag loss)
-        const double LegDeployDelay = 1.5;     // s after landing-burn ignition
-        const double LegClearance = 4.1;       // m from the engine bells down to the deployed leg pads
+        static double LegDeployDelay => Autopilot.P.LegDeployDelay;   // s after landing-burn ignition (Sparrow 1.5)
+        static double LegClearance => Autopilot.P.LegClearance;       // m from the engine bells down to the deployed leg pads (Sparrow 4.1)
         static double _restSince = -1;
         const double MaxHoldApproach = 4.0;    // m/s; fastest sideways approach the low-altitude hold asks for
+
+        static double3 _corrDir;
+        static double3 _wantF; static bool _haveWantF; static double _wantT;
+
+        /// roll reference for the aero descent. Sparrow: none (roll up = local up). Condor: roll so the strakes' lift axis
+        /// lies along the correction (the tilt plane), whichever way round is closer, so they add lift where it is needed.
+        static double3 StrakeRoll(Vehicle v, double3 want, double3 defaultUp)
+        {
+            if (Autopilot.P.StrakeLiftAxis != 'Z' || V.Len(_corrDir) < 0.5) return defaultUp;
+            var f = V.Norm(want);
+            var c = V.Sub(_corrDir, V.Mul(f, V.Dot(_corrDir, f)));          // correction, perpendicular to the nose
+            if (V.Len(c) < 0.2) return defaultUp;
+            c = V.Norm(c);
+            var zNow = Double3Ex.Transform(new double3(0, 0, 1), v.GetBody2Cci());
+            // Point() turns body -Z toward rollUp; we want body Z = +-c
+            return V.Dot(zNow, c) >= 0 ? V.Mul(c, -1.0) : c;
+        }
 
         static double3 AeroSteer(Nav n, double3 pad, double maxTiltDeg)
         {
@@ -1049,6 +1244,7 @@ namespace SterlingFlight
             }
             var corr = n.Horizontal(V.Sub(aim, impact));
             double m = V.Len(corr);
+            if (m > 150) _corrDir = V.Mul(corr, 1.0 / m);                   // strake roll keeps the last real correction
             double along = -V.Dot(corr, hdir), across = V.Len(V.Sub(corr, V.Mul(hdir, V.Dot(corr, hdir))));
             if (Autopilot.Cfg.Droneship && inAir && m > 150)
             {
@@ -1072,13 +1268,24 @@ namespace SterlingFlight
             }
             if (m < 5 || n.Q < 500) { AeroDiag(n, retro, retro, corr, maxTiltDeg); return retro; }
             // engines-first body: tilting the nose AWAY from where the impact must move makes body + fin lift push it there
-            double gain = n.Alt < 10000 ? 12.0 : 40.0;                       // metres of miss per degree of tilt
+            var P = Autopilot.P;
+            double gain = P.AeroGainBlend                                    // metres of miss per degree of tilt
+                ? P.AeroGainLow + (P.AeroGainHigh - P.AeroGainLow) * Math.Clamp((n.Alt - 5000) / 10000.0, 0, 1)
+                : (n.Alt < 10000 ? P.AeroGainLow : P.AeroGainHigh);
             // 2026-11-25 drone ship misses: below ~20 km a big miss asked for up to 15 deg at high dynamic pressure, the
             // booster could not hold it (18-31 deg off the wanted attitude at landing-burn start) and the miss grew by
             // ~1 km per 4 s. Allow less tilt the denser the air: full maxTilt up to 10 kPa, down to 4 deg at 60 kPa.
             double qCap = maxTiltDeg - (maxTiltDeg - 4.0) * Math.Clamp((n.Q - 10000) / 50000.0, 0, 1);
             double tiltDeg = Math.Min(m / gain, qCap);
             var want = V.Norm(V.Sub(retro, V.Mul(V.Norm(corr), Math.Tan(tiltDeg * Math.PI / 180))));
+            if (P.AeroTiltTau > 0)
+            {
+                double now = Autopilot.Now, dtw = now - _wantT; _wantT = now;
+                if (!_haveWantF || dtw <= 0 || dtw > 1.0) _wantF = want;
+                else _wantF = V.Norm(V.Add(_wantF, V.Mul(V.Sub(want, _wantF), Math.Min(1.0, dtw / P.AeroTiltTau))));
+                _haveWantF = true;
+                want = _wantF;
+            }
             AeroDiag(n, retro, want, corr, qCap);
             return want;
         }
@@ -1110,7 +1317,7 @@ namespace SterlingFlight
             double comX = v.FlightComputer.CenterOfMassAsmb.X;
             double low = double.PositiveInfinity;
             foreach (var p in v.Parts.Parts)
-                if (p.Template?.Id == Parts.Octaweb) low = Math.Min(low, p.PositionVehicleAsmb.X - 1.35);
+                if (p.Template?.Id == Parts.Octaweb) low = Math.Min(low, p.PositionVehicleAsmb.X - Autopilot.P.BellsBelowKey);
             double h = Autopilot.Cfg.Droneship ? n.Rmag - V.Len(DroneShip.DeckCci(n)) : n.RadarAlt;
             if (double.IsInfinity(low)) return h;
             double cosTilt = Math.Max(0.2, Math.Abs(V.Dot(V.Norm(n.Nose), n.Up)));
@@ -1169,7 +1376,7 @@ namespace SterlingFlight
                     // the thrust into horizontal speed; cut off at circular speed
                     double aT = Math.Max(0.1, ThrustAccel(v, n));
                     double vCircT = Math.Sqrt(n.Mu / target);
-                    double ve = 348 * 9.80665;                                       // vacuum engine Isp
+                    double ve = Autopilot.P.UpperIsp * 9.80665;                      // vacuum engine Isp (Anvil Vac 348 s, Aerie Vac ~440 s)
                     double dvGo = Math.Max(vCircT - vhMag, 0) + 0.5 * Math.Abs(vz);
                     double T = Math.Max(n.Mass / (aT * n.Mass / ve) * (1 - Math.Exp(-dvGo / ve)), 25.0);
                     // vertical accel profile a0 + a1 t that ends at the target radius with vz = 0 after T
@@ -1218,7 +1425,7 @@ namespace SterlingFlight
         static double ThrustAccel(Vehicle v, Nav n)
         {
             var t = v.FlightComputer.ActiveEnginePerformanceMax.Thrust;
-            if (t <= 1f) t = 981e3f;
+            if (t <= 1f) t = (float)Autopilot.P.UpperThrustFallbackN;
             return t / Math.Max(n.Mass, 1000);
         }
     }
@@ -1319,6 +1526,10 @@ namespace SterlingFlight
         [HarmonyPrefix]
         static void Prefix(Vehicle __instance)
         {
+            // hand-back re-apply runs here, before the game copies the flight computer for the physics worker: written from
+            // the UI hook it came after that copy, and the worker's result overwrote it every frame (Rate kept spinning)
+            try { Autopilot.ReapplyReleases(__instance); }
+            catch (Exception e) { Log.ErrorOnce("pilot-reapply-hook", e.ToString()); }
             try { Autopilot.Tick(__instance); }
             catch (Exception e) { Log.ErrorOnce("autopilot", e.ToString()); }
         }
@@ -1358,7 +1569,7 @@ namespace SterlingFlight
     [HarmonyPatch(typeof(Program), "OnDrawUiFrame")]
     internal static class AutopilotWindow
     {
-        internal static bool Open = true;   // also toggled from the Sterling Orbital menu (SterlingMenu.cs)
+        internal static bool Open = true;   // Sparrow panel; also toggled from the Sterling Orbital menu (SterlingMenu.cs)
 
         [HarmonyPostfix]
         static void Postfix()
@@ -1368,9 +1579,14 @@ namespace SterlingFlight
                 var v = Program.ControlledVehicle;
                 var io = ImGui.GetIO();
                 if (io.KeyCtrl && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F, repeat: false)) Open = !Open;
-                bool sparrow = Autopilot.Active || Autopilot.AwaitingRecovery || (v != null && Autopilot.HasPart(v, Parts.Octaweb));
-                if (!sparrow || !Open) return;
-                MissionPanel.Draw(v, ref Open);
+                // between missions the panel follows the controlled vehicle (Sparrow or Condor); during one it stays on it
+                if (!Autopilot.Active && !Autopilot.AwaitingRecovery)
+                {
+                    var prof = Profiles.For(v);
+                    if (prof == null) return;
+                    Autopilot.Select(prof);
+                }
+                if (Open) MissionPanel.Draw(v, ref Open);
             }
             catch (Exception e) { Log.ErrorOnce("apwindow", e.ToString()); }
         }

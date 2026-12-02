@@ -35,11 +35,13 @@
 
   <ItemGroup>
     <None Update="mod.toml" CopyToOutputDirectory="Always" />
+    <None Update="Shaders\sterling_fx.glsl" CopyToOutputDirectory="Always" />
   </ItemGroup>
 
   <Target Name="DeployMod" AfterTargets="Build" Condition="'$(DeployMod)' == 'true'">
-    <MakeDir Directories="$(ModOut)" />
+    <MakeDir Directories="$(ModOut);$(ModOut)\Shaders" />
     <Copy SourceFiles="$(TargetPath);$(OutDir)mod.toml;$(OutDir)SterlingFlight.deps.json" DestinationFolder="$(ModOut)" />
+    <Copy SourceFiles="$(OutDir)Shaders\sterling_fx.glsl" DestinationFolder="$(ModOut)\Shaders" />
   </Target>
 
 </Project>

@@ -30,6 +30,9 @@ namespace SterlingFlight
         public void OnFullyLoaded()
         {
             Log.Info("loading, KSA " + typeof(Vehicle).Assembly.GetName().Version);
+            SterlingMenu.Register();       // this mod's entry in the shared Sterling Orbital menu
+            LensFx.LoadSettings();
+            LensFx.InstallShader();   // must run before the game builds its composite renderer (it does, right after LoadAll)
             H = new Harmony("SterlingFlight");
             try
             {
@@ -41,7 +44,7 @@ namespace SterlingFlight
                     catch (Exception e) { Log.Error("patch " + t.Name + " failed: " + (e.InnerException?.InnerException?.Message ?? e.InnerException?.Message ?? e.Message)); }
                 }
                 Webcast.RequestFontRebuild();   // the atlas was built before we loaded: rebuild once to add Bai Jamjuree
-                _ = FinAero.Mesh;   // build the fin aero mesh now so the log shows it
+                foreach (var k in FinKinds.All) _ = FinAero.MeshFor(k);   // build the fin aero meshes now so the log shows them
                 Log.Info("patched: " + string.Join(", ", H.GetPatchedMethods().Select(m => m.DeclaringType?.Name + "." + m.Name)));
             }
             catch (Exception e) { Log.Error("patching failed: " + e); }
@@ -50,32 +53,66 @@ namespace SterlingFlight
         [StarMapUnload]
         public void Unload()
         {
+            try { Director.Stop(); LensFx.Want = 0; LensFx.Apply(); } catch { }
             H?.UnpatchAll(H.Id);
             H = null;
         }
     }
 
-    internal static class Tuning
+    /// <summary>one kind of steerable fin: how to recognise it, where it turns, its control + aero numbers</summary>
+    internal sealed class FinKind
     {
-        public const string ModuleId = "SparrowGridFinDeploy";
-        public const string PartId = "SparrowGridFin";
-        // grid fin in its part space (KSA / glTF axes): hinge at (0,0,-0.212); deployed the fin sticks out
-        // along -Z, its lattice cells look along +X (the vehicle axis).
-        public static readonly double3 CpPart = new(0.0, 0.0, -1.10);
-        public static readonly double3 SpanPart = new(0.0, 0.0, -1.0);
-        public static readonly double3 CellPart = new(1.0, 0.0, 0.0);
-        public const double Area = 2.0;               // m^2, lattice planform (~1.4 m x 1.5 m)
-        public const double NormalCoeff = 1.8;        // normal force per unit sin(alpha) (grid fins are very effective)
-        public const double DragCoeff = 0.8;          // lattice drag
-        public const double MaxDeflection = 20.0 * Math.PI / 180.0;
-        public const double Gain = 1.5;               // command -> deflection fraction
-        public const double DeploySeconds = 3.0;      // matches the deploy animation
-        public const double SlewRate = 60.0 * Math.PI / 180.0; // fin actuator rad/s
+        public string Name = "";
+        public string ModuleId = "";          // KeyframeAnimationModule key on the fin part
+        public string PartId = "";            // part template id (substring match)
+        public string SubPart = "";           // moving subpart key (substring match)
+        // part space (KSA / glTF axes)
+        public double3 CpPart, SpanPart, CellPart;
+        // the moving subpart's local frame: hinge point and the axis it turns about
+        public double3 HingeLocal, SpanLocal;
+        public double NormalCoeff, DragCoeff;  // controller sign model only (forces come from the KSA aero law)
+        public double MaxDeflection, Gain, SlewRate, DeploySeconds = 3.0;
+        public bool AlwaysDeployed;
+        public Action<KSA.Aero.AeroShapeSetBuilder> Shapes = _ => { };   // aero shape in the moving subpart's frame
+        public ulong MeshHash;
+    }
+
+    internal static class FinKinds
+    {
+        // Sparrow grid fin in its part space: hinge at (0,0,-0.212); deployed the fin sticks out along -Z, its
+        // lattice cells look along +X (the vehicle axis). Fin subpart frame = stowed fin, hangs along -X.
+        public static readonly FinKind Sparrow = new()
+        {
+            Name = "Sparrow grid fin", ModuleId = "SparrowGridFinDeploy", PartId = "SparrowGridFin", SubPart = "Fin1",
+            CpPart = new(0.0, 0.0, -1.10), SpanPart = new(0.0, 0.0, -1.0), CellPart = new(1.0, 0.0, 0.0),
+            HingeLocal = new(0.0, 0.0, -0.212), SpanLocal = new(-1.0, 0.0, 0.0),
+            NormalCoeff = 1.8, DragCoeff = 0.8,               // grid fins are very effective; lattice drag
+            MaxDeflection = 20.0 * Math.PI / 180.0, Gain = 1.5, SlewRate = 60.0 * Math.PI / 180.0, DeploySeconds = 3.0,
+            Shapes = FinAero.GridLattice, MeshHash = 0xF9F1A7713Eul,
+        };
+
+        public static readonly FinKind[] All = { Sparrow };
+
+        public static FinKind? Match(string? moduleId, string? partId)
+        {
+            foreach (var k in All)
+                if (moduleId == k.ModuleId || (partId?.Contains(k.PartId, StringComparison.Ordinal) ?? false)) return k;
+            return null;
+        }
+
+        public static FinKind? OfPart(Part p)
+        {
+            var id = p.Template?.Id;
+            if (id == null) return null;
+            foreach (var k in All) if (id.Contains(k.PartId, StringComparison.Ordinal)) return k;
+            return null;
+        }
     }
 
     internal sealed class Fin
     {
         public ulong Key;
+        public FinKind Kind = FinKinds.Sparrow;
         public double3 Pos, Span, Cell;   // body frame (vehicle assembly axes, origin at CoM)
         public double Deploy;             // 0..1
         public double Deflection;         // rad, slewed (drives both the forces and the visual)
@@ -150,17 +187,17 @@ namespace SterlingFlight
             {
                 var m = mods[i];
                 var part = m.Parent;
-                bool isFin = m.TemplateId == Tuning.ModuleId ||
-                             (part?.Template?.Id?.Contains(Tuning.PartId, StringComparison.Ordinal) ?? false);
+                var kind = FinKinds.Match(m.TemplateId, part?.Template?.Id);
                 if (!_loggedIds)
-                    Log.Info($"animation module '{m.TemplateId}' on part '{part?.Template?.Id}' -> grid fin: {isFin}");
-                if (!isFin || part == null) continue;
+                    Log.Info($"animation module '{m.TemplateId}' on part '{part?.Template?.Id}' -> fin: {kind?.Name ?? "no"}");
+                if (kind == null || part == null) continue;
 
-                // deploy fraction follows the animation goal at the animation's pace
-                var target = m.TimeGoal > 0.0f ? 1.0 : 0.0;
-                var fin = Registry.FinObjs.GetOrAdd(m.InstanceId, id => new Fin { Key = id, Deploy = target, Stamp = now });
+                // deploy fraction follows the animation goal at the animation's pace (always-out fins: 1)
+                var target = kind.AlwaysDeployed || m.TimeGoal > 0.0f ? 1.0 : 0.0;
+                var fin = Registry.FinObjs.GetOrAdd(m.InstanceId, id => new Fin { Key = id, Kind = kind, Deploy = target, Stamp = now });
+                fin.Kind = kind;
                 var dt = Math.Clamp((now - fin.Stamp) / 1000.0, 0.0, 0.5);
-                fin.Deploy += Math.Clamp(target - fin.Deploy, -dt / Tuning.DeploySeconds, dt / Tuning.DeploySeconds);
+                fin.Deploy += Math.Clamp(target - fin.Deploy, -dt / kind.DeploySeconds, dt / kind.DeploySeconds);
                 fin.Stamp = now;
                 fin.Module = m;
                 fin.SlewDt = dt;
@@ -168,11 +205,11 @@ namespace SterlingFlight
                 var M = part.MatrixAsmb2VehicleAsmb;
                 var com = vus.GetReadOnlyProps().CenterOfMassAsmb;
                 var comD = new double3(com.X, com.Y, com.Z);
-                var cp = Double3Ex.Transform(Tuning.CpPart, M);
-                var span = V.Norm(V.Sub(Double3Ex.Transform(V.Add(Tuning.CpPart, Tuning.SpanPart), M), cp));
-                var cell = V.Norm(V.Sub(Double3Ex.Transform(V.Add(Tuning.CpPart, Tuning.CellPart), M), cp));
+                var cp = Double3Ex.Transform(kind.CpPart, M);
+                var span = V.Norm(V.Sub(Double3Ex.Transform(V.Add(kind.CpPart, kind.SpanPart), M), cp));
+                var cell = V.Norm(V.Sub(Double3Ex.Transform(V.Add(kind.CpPart, kind.CellPart), M), cp));
                 fin.Pos = V.Sub(cp, comD); fin.Span = span; fin.Cell = cell;
-                fin.Flow ??= FinAero.NewFlow();
+                fin.Flow ??= FinAero.NewFlow(kind);
                 fin.Pose = FinAero.ComputePose(part, fin);
                 (fins ??= new()).Add(fin);
             }
@@ -211,14 +248,15 @@ namespace SterlingFlight
                 if (cmdLen > 1e-6 && speed > 1.0 && fin.Deploy > 0.5)
                 {
                     var n0 = V.Norm(V.Cross(fin.Span, fin.Cell));
-                    var g = V.Sub(V.Cross(fin.Pos, ControlModel.Force(1.0, fin, n0, flow, +Tuning.MaxDeflection)),
-                                  V.Cross(fin.Pos, ControlModel.Force(1.0, fin, n0, flow, -Tuning.MaxDeflection)));
+                    var k = fin.Kind;
+                    var g = V.Sub(V.Cross(fin.Pos, ControlModel.Force(1.0, fin, n0, flow, +k.MaxDeflection)),
+                                  V.Cross(fin.Pos, ControlModel.Force(1.0, fin, n0, flow, -k.MaxDeflection)));
                     var gl = V.Len(g);
                     if (gl > 1e-12)
-                        target = Tuning.MaxDeflection * Math.Clamp(Tuning.Gain * V.Dot(cmd, g) / gl, -1.0, 1.0);
+                        target = k.MaxDeflection * Math.Clamp(k.Gain * V.Dot(cmd, g) / gl, -1.0, 1.0);
                 }
                 fin.Target = target;
-                var step = Tuning.SlewRate * fin.SlewDt;            // hydraulic actuator slew rate
+                var step = fin.Kind.SlewRate * fin.SlewDt;            // hydraulic actuator slew rate
                 fin.Deflection += Math.Clamp(target - fin.Deflection, -step, step);
             }
 
@@ -237,8 +275,8 @@ namespace SterlingFlight
             var c = V.Add(V.Mul(fin.Cell, Math.Cos(defl)), V.Mul(n0, Math.Sin(defl)));
             var n = V.Sub(V.Mul(n0, Math.Cos(defl)), V.Mul(fin.Cell, Math.Sin(defl)));
             _ = c;
-            var normal = V.Mul(n, k * Tuning.NormalCoeff * V.Dot(flow, n));
-            var drag = V.Mul(flow, k * Tuning.DragCoeff);
+            var normal = V.Mul(n, k * fin.Kind.NormalCoeff * V.Dot(flow, n));
+            var drag = V.Mul(flow, k * fin.Kind.DragCoeff);
             return V.Add(normal, drag);
         }
     }
@@ -263,10 +301,7 @@ namespace SterlingFlight
     [HarmonyPatch(typeof(KeyframeAnimationModule), nameof(KeyframeAnimationModule.ApplyAnimationTransforms))]
     internal static class DeflectFinVisual
     {
-        // fin subpart local frame = part space of the stowed fin: hinge shaft centre, fin hangs along -X
-        internal static readonly double3 HingeLocal = new(0.0, 0.0, -0.212);
-        internal static readonly double3 SpanLocal = new(-1.0, 0.0, 0.0);
-        internal const string FinSubPart = "Fin1";
+        // hinge point + turning axis in the fin subpart's local frame: per fin kind (FinKind.HingeLocal / SpanLocal)
         static bool _logged;
 
         [HarmonyPostfix]
@@ -279,7 +314,7 @@ namespace SterlingFlight
                 if (parent == null) return;
                 // the fin's colliders are part-level (they never move with the animation): no rebuilds
                 ContactMath.KeepColliders(parent);
-                var sp = FinSub(parent);
+                var sp = FinSub(parent, fin.Kind);
                 if (sp == null) return;
                 // pose straight from the animation (deploy state), before our deflection: aero + visual use it
                 fin.AnimQ = sp.Asmb2ParentAsmb; fin.AnimT = sp.PositionParentAsmb; fin.HasAnimPose = true;
@@ -288,11 +323,11 @@ namespace SterlingFlight
             catch (Exception e) { Log.ErrorOnce("visual", e.ToString()); }
         }
 
-        internal static Part? FinSub(Part parent)
+        internal static Part? FinSub(Part parent, FinKind kind)
         {
             var subs = parent.SubParts;
             for (int i = 0; i < subs.Length; i++)
-                if (subs[i].Id != null && subs[i].Id.Contains(FinSubPart, StringComparison.Ordinal)) return subs[i];
+                if (subs[i].Id != null && subs[i].Id.Contains(kind.SubPart, StringComparison.Ordinal)) return subs[i];
             return null;
         }
 
@@ -303,7 +338,7 @@ namespace SterlingFlight
             {
                 var parent = fin.Module?.Parent;
                 if (parent == null) return;
-                sp ??= FinSub(parent);
+                sp ??= FinSub(parent, fin.Kind);
                 if (sp == null) return;
                 if (!fin.HasAnimPose)
                 {
@@ -317,8 +352,8 @@ namespace SterlingFlight
                     if (!_logged && deflect) { _logged = true; Log.Info("deflecting fin subpart '" + sp.Id + "'"); }
                     var Q = fin.AnimQ;
                     var T = fin.AnimT;
-                    var axis = V.Norm(Double3Ex.Transform(SpanLocal, Q));      // span axis, parent-assembly frame
-                    var hingeRel = Double3Ex.Transform(HingeLocal, Q);         // hinge relative to the subpart origin
+                    var axis = V.Norm(Double3Ex.Transform(fin.Kind.SpanLocal, Q));      // turning axis, parent-assembly frame
+                    var hingeRel = Double3Ex.Transform(fin.Kind.HingeLocal, Q);         // hinge relative to the subpart origin
                     var D = doubleQuat.CreateFromAxisAngle(axis, fin.Deflection);
                     // rotate about the span axis through the hinge P = T + hingeRel:
                     //   T' = D (T - P) + P = T + hingeRel - D hingeRel,   Q' = D * Q
@@ -371,6 +406,7 @@ namespace SterlingFlight
         public static void Info(string s) => Write("INFO  " + s);
         public static void Error(string s) => Write("ERROR " + s);
         public static void ErrorOnce(string key, string s) { if (Once.TryAdd(key, true)) Error(s); }
+        public static void InfoOnce(string key, string s) { if (Once.TryAdd(key, true)) Info(s); }
 
         static void Write(string s)
         {

@@ -1,4 +1,4 @@
-// FinAero - grid fin forces from KSA's own aerodynamics (build 5901+ panel-method aero).
+// FinAero - steerable fin forces (Sparrow grid fins, Condor plate fins) from KSA's own aerodynamics (build 5901+ panel-method aero).
 //
 // KSA builds one aero panel mesh per vehicle from its colliders and only rebuilds it when the vehicle's shape
 // changes (and the physics step waits for that rebuild), so a fin that turns every frame can't live in that mesh.
@@ -30,37 +30,31 @@ namespace SterlingFlight
 
     internal static class FinAero
     {
-        // Lattice in the fin subpart's local frame (= stowed fin, KSA/glTF axes): span along local -X from the
+        // Sparrow lattice in the fin subpart's local frame (= stowed fin, KSA/glTF axes): span along local -X from the
         // hinge (tip at X -1.714), chord along Y (+/-0.69), cells look along local Z (lattice depth, centre -0.2475).
         // Plates are thin boxes -> KSA treats them as sheets (two-sided panels).
         const float X0 = -1.69f, X1 = -0.22f, YHalf = 0.675f, ZCentre = -0.2475f, Depth = 0.30f, Plate = 0.02f;
         const int SpanCells = 7, ChordCells = 6;
 
-        static Aerodynamics? _aero;
-        static bool _failed;
+        static readonly Dictionary<FinKind, Aerodynamics?> _aero = new();
         static readonly object Lock = new();
 
-        public static Aerodynamics? Mesh
+        /// <summary>the kind's own aero mesh, built once by KSA's builder (null if the build failed)</summary>
+        public static Aerodynamics? MeshFor(FinKind kind)
         {
-            get
+            lock (Lock)
             {
-                if (_aero != null || _failed) return _aero;
-                lock (Lock)
-                {
-                    if (_aero == null && !_failed)
-                    {
-                        try { _aero = Build(); }
-                        catch (Exception e) { _failed = true; Log.Error("fin aero mesh build failed: " + e); }
-                        if (_aero == null) _failed = true;
-                    }
-                }
-                return _aero;
+                if (_aero.TryGetValue(kind, out var a)) return a;
+                Aerodynamics? built = null;
+                try { built = Build(kind); }
+                catch (Exception e) { Log.Error(kind.Name + " aero mesh build failed: " + e); }
+                _aero[kind] = built;
+                return built;
             }
         }
 
-        static Aerodynamics? Build()
+        internal static void GridLattice(AeroShapeSetBuilder b)
         {
-            var b = new AeroShapeSetBuilder();
             // spanwise stations (plates normal to the span) incl. root + tip frame
             for (int i = 0; i <= SpanCells; i++)
             {
@@ -75,31 +69,37 @@ namespace SterlingFlight
                 b.Add(new AeroShape(AeroShapeKind.Box, Quaternion.Identity, new Vector3(0.5f * (X0 + X1), y, ZCentre),
                     new Vector3(0.5f * (X1 - X0), 0.5f * Plate, 0.5f * Depth)), 0);
             }
+        }
+
+
+        static Aerodynamics? Build(FinKind kind)
+        {
+            var b = new AeroShapeSetBuilder();
+            kind.Shapes(b);
             var shapes = b.Build();
-            var source = new AeroMeshSource(shapes, new[] { "SparrowGridFinLattice" }, 0xF9F1A7713Eul);
+            var source = new AeroMeshSource(shapes, new[] { kind.PartId + "Aero" }, kind.MeshHash);
             var builder = new AerodynamicsBuilder();
             builder.Start(source, null, null, null);   // no worker pool -> builds synchronously
             var aero = builder.AwaitFinished();
-            if (aero == null || aero.Mesh == null) { Log.Error("fin aero mesh: builder returned nothing (failed=" + builder.HasFailed + ")"); return null; }
+            if (aero == null || aero.Mesh == null) { Log.Error(kind.Name + " aero mesh: builder returned nothing (failed=" + builder.HasFailed + ")"); return null; }
             var m = aero.Mesh;
-            Log.Info($"fin aero mesh built in {aero.BuildMillis:F0} ms: {m.SolidPanels.Length} solid + {m.SheetPanels.Length} sheet panels, faces {m.Surface.FaceCount}");
+            Log.Info($"{kind.Name} aero mesh built in {aero.BuildMillis:F0} ms: {m.SolidPanels.Length} solid + {m.SheetPanels.Length} sheet panels, faces {m.Surface.FaceCount}");
             return aero;
         }
 
-        public static AeroSurfaceFlow? NewFlow()
+        public static AeroSurfaceFlow? NewFlow(FinKind kind)
         {
-            var a = Mesh;
+            var a = MeshFor(kind);
             if (a == null || a.Mesh.Surface.FaceCount == 0) return null;
             return new AeroSurfaceFlow(a.Mesh.Surface, new BufferPool());
         }
 
-        /// <summary>live fin frame: part transform * animation pose * actuator deflection about the span axis</summary>
+        /// <summary>live fin frame: part transform * animation pose * actuator deflection about the turning axis</summary>
         public static FinPose? ComputePose(Part part, Fin? fin)
         {
-            Part? sp = null;
-            var subs = part.SubParts;
-            for (int i = 0; i < subs.Length; i++)
-                if (subs[i].Id != null && subs[i].Id.Contains(DeflectFinVisual.FinSubPart, StringComparison.Ordinal)) { sp = subs[i]; break; }
+            var kind = fin?.Kind ?? FinKinds.OfPart(part);
+            if (kind == null) return null;
+            Part? sp = DeflectFinVisual.FinSub(part, kind);
             if (sp == null) return null;
 
             doubleQuat Q; double3 T;
@@ -108,8 +108,8 @@ namespace SterlingFlight
             double defl = fin?.Deflection ?? 0.0;
             if (Math.Abs(defl) > 1e-7)
             {
-                var axis = V.Norm(Double3Ex.Transform(DeflectFinVisual.SpanLocal, Q));
-                var hingeRel = Double3Ex.Transform(DeflectFinVisual.HingeLocal, Q);
+                var axis = V.Norm(Double3Ex.Transform(kind.SpanLocal, Q));
+                var hingeRel = Double3Ex.Transform(kind.HingeLocal, Q);
                 var D = doubleQuat.CreateFromAxisAngle(axis, defl);
                 T = V.Sub(V.Add(T, hingeRel), Double3Ex.Transform(hingeRel, D));
                 Q = doubleQuat.Concatenate(Q, D);
@@ -120,8 +120,10 @@ namespace SterlingFlight
             return new FinPose(o, Axis(new double3(1, 0, 0)), Axis(new double3(0, 1, 0)), Axis(new double3(0, 0, 1)));
         }
 
-        public static bool IsFinPart(Part p) =>
-            p.Template?.Id?.Contains(Tuning.PartId, StringComparison.Ordinal) ?? false;
+        // steerable fins of every Sterling vehicle stay out of the vehicle aero mesh (each mod adds its own fins' loads),
+        // so whichever Sterling mod's prefix runs last, no fin is counted twice
+        static readonly string[] AllSterlingFins = { "SparrowGridFin", "CondorFinPart" };
+        public static bool IsFinPart(Part p) { var id = p.Template?.Id; if (id == null) return false; foreach (var f in AllSterlingFins) if (id.Contains(f, StringComparison.Ordinal)) return true; return false; }
     }
 
     // ------------------------------------------------------------------ physics: fin loads every sub-step
@@ -219,7 +221,7 @@ namespace SterlingFlight
                 var shapes = builder.Build();
                 __result = new AeroMeshSource(shapes, names.ToArray(), (ulong)HashFn.Invoke(null, new object[] { shapes })!);
                 TreeOf.AddOrUpdate(__result, tree);
-                if (skipped > 0 && !_logged) { _logged = true; Log.Info($"vehicle aero mesh: {skipped} grid fin part(s) handled by the fin aero model"); }
+                if (skipped > 0 && !_logged) { _logged = true; Log.Info($"vehicle aero mesh: {skipped} fin part(s) handled by the fin aero model"); }
                 return false;
             }
             catch (Exception e) { Log.ErrorOnce("gather-aero", e.ToString()); return true; }
@@ -251,14 +253,16 @@ namespace SterlingFlight
             try
             {
                 if (!ExcludeFinsFromVehicleAero.TreeOf.TryGetValue(aerodynamics.Source, out var tree)) return;
-                var finAero = FinAero.Mesh;
-                if (finAero == null) return;
                 _inside = true;
                 var parts = tree.Parts;
                 for (int i = 0; i < parts.Length; i++)
                 {
                     var part = parts[i];
-                    if (part.IsSubPart || !FinAero.IsFinPart(part)) continue;
+                    if (part.IsSubPart) continue;
+                    var kind = FinKinds.OfPart(part);
+                    if (kind == null) continue;
+                    var finAero = FinAero.MeshFor(kind);
+                    if (finAero == null) continue;
                     Fin? fin = FindFin(part);
                     var pose = FinAero.ComputePose(part, fin);
                     if (pose == null) continue;
