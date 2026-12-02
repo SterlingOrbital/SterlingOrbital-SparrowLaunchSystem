@@ -1,4 +1,4 @@
-# Sterling Orbital: Sparrow Launch System (v1.0.0)
+# Sterling Orbital: Sparrow Launch System (v1.1.0)
 
 ![Sparrow on the drone ship](sparrow_hero.jpg)
 
