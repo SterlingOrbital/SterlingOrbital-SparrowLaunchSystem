@@ -1,8 +1,8 @@
-# Sterling Orbital: Sparrow Launch System (v1.1.0)
+# Sterling Orbital: Sparrow Launch System (v1.1.1)
 
 ![Sparrow on the drone ship](sparrow_hero.jpg)
 
-**[Download the latest release](https://github.com/SterlingOrbital/SterlingOrbital-SparrowLaunchSystem/releases/latest)** (`SterlingOrbital_v1.1.0.zip`)
+**[Download the latest release](https://github.com/SterlingOrbital/SterlingOrbital-SparrowLaunchSystem/releases/latest)** (`SterlingOrbital_v1.1.1.zip`)
 
 A reusable two-stage rocket for Kitten Space Agency, with its own engines, a drone ship, and flight software that
 flies the whole mission: ascent, staging, and a propulsive landing of the first stage either back at the launch
@@ -26,7 +26,7 @@ One mod folder, `SterlingOrbital`, with everything in it:
 
 ## Requirements
 
-- Kitten Space Agency, build 2026.11.25.5949 or newer.
+- Kitten Space Agency, build 2026.12.7.6067 or newer.
 - The StarMap mod loader (the flight software is a StarMap mod).
 
 ## Install
