@@ -75,8 +75,9 @@ namespace SterlingFlight
                 _mission = Autopilot.Stack;
                 _flipShown = _flipSeen = _wbAscentShown = false; _farSinceSim = 0; _flipUntilSim = 0;
             }
-            _cloudTopM = CloudDeckTop();
             CameraRig.EngageMain();
+            try { _cloudTopM = CloudDeckTop(); }
+            catch (Exception ex) { _cloudTopM = 3000.0; Log.ErrorOnce("cloudtop", "director: cloud deck lookup failed: " + ex.Message); }
             Log.Info($"director: on (cloud deck top {_cloudTopM:0} m)");
         }
 

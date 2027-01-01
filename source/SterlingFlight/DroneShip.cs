@@ -124,7 +124,8 @@ namespace SterlingFlight
                 if (oc != null) { double h = oc.GetOceanHeightAtPositionCcf(cel, dirCcf); if (double.IsFinite(h) && Math.Abs(h) < 5000) return cel.MeanRadius + h; }
             }
             catch { }
-            return cel.MeanRadius + OceanLevel(cel);
+            try { return cel.MeanRadius + OceanLevel(cel); }
+            catch (Exception ex) { Log.ErrorOnce("sealevel", "drone ship: ocean level lookup failed: " + ex.Message); return cel.MeanRadius; }
         }
 
         public static double DeckRadius;                  // live: water surface + freeboard, kept by the station keeping
